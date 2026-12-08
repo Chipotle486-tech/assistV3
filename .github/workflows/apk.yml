@@ -1,0 +1,473 @@
+name: apk
+on: workflow_dispatch
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: wrapper
+        run: gradle wrapper --gradle-version 8.7
+      - name: proyecto
+        run: |
+          mkdir -p app/src/main/java/com/zz/aimassist
+          echo "sdk.dir=$ANDROID_HOME" > local.properties
+          cat > gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx2048m
+          android.useAndroidX=true
+          android.nonTransitiveRClass=true
+          EOF
+          cat > settings.gradle.kts <<'EOF'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "Assist"
+          include(":app")
+          EOF
+          cat > build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF
+          cat > app/build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          android {
+              namespace = "com.zz.aimassist"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "com.zz.aimassist"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              buildTypes { release { isMinifyEnabled = false } }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          dependencies {
+              implementation("androidx.core:core-ktx:1.13.1")
+              implementation("dev.rikka.shizuku:api:13.1.5")
+              implementation("dev.rikka.shizuku:provider:13.1.5")
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <application
+                  android:allowBackup="false"
+                  android:label="Assist"
+                  android:theme="@android:style/Theme.Material.Light.NoActionBar">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <service
+                      android:name=".CaptureService"
+                      android:exported="false"
+                      android:foregroundServiceType="mediaProjection" />
+                  <provider
+                      android:name="rikka.shizuku.ShizukuProvider"
+                      android:authorities="${applicationId}.shizuku"
+                      android:enabled="true"
+                      android:exported="false"
+                      android:multiprocess="false"
+                      android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
+              </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/com/zz/aimassist/Main.kt <<'EOF'
+          package com.zz.aimassist
+
+          import android.Manifest
+          import android.app.Activity
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.Service
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.graphics.Canvas
+          import android.graphics.Paint
+          import android.graphics.PixelFormat
+          import android.hardware.display.DisplayManager
+          import android.hardware.display.VirtualDisplay
+          import android.media.ImageReader
+          import android.media.projection.MediaProjection
+          import android.media.projection.MediaProjectionManager
+          import android.net.Uri
+          import android.os.Build
+          import android.os.Bundle
+          import android.os.Handler
+          import android.os.HandlerThread
+          import android.os.IBinder
+          import android.os.SystemClock
+          import android.provider.Settings
+          import android.view.Gravity
+          import android.view.Surface
+          import android.view.View
+          import android.view.WindowManager
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import android.widget.TextView
+          import android.widget.Toast
+          import java.io.InputStream
+          import java.io.OutputStream
+          import java.nio.ByteBuffer
+          import kotlin.concurrent.thread
+          import kotlin.math.hypot
+          import kotlin.random.Random
+          import rikka.shizuku.Shizuku
+
+          object Shell {
+              private var proc: Process? = null
+              private var out: OutputStream? = null
+
+              fun open(): Boolean {
+                  close()
+                  return try {
+                      val p = Shizuku.newProcess(arrayOf("sh"), null, null)
+                      proc = p
+                      out = p.outputStream
+                      drain(p.inputStream)
+                      drain(p.errorStream)
+                      true
+                  } catch (t: Throwable) { close(); false }
+              }
+
+              private fun drain(s: InputStream) {
+                  Thread {
+                      val b = ByteArray(4096)
+                      runCatching { while (s.read(b) >= 0) {} }
+                  }.apply { isDaemon = true }.start()
+              }
+
+              fun run(cmd: String) {
+                  val o = out ?: return
+                  runCatching { o.write((cmd + "\n").toByteArray()); o.flush() }
+              }
+
+              fun exec(cmd: String): String = try {
+                  val p = Shizuku.newProcess(arrayOf("sh", "-c", cmd), null, null)
+                  val t = p.inputStream.bufferedReader().readText()
+                  p.waitFor()
+                  t
+              } catch (t: Throwable) { "" }
+
+              fun close() {
+                  runCatching { out?.close() }
+                  runCatching { proc?.destroy() }
+                  out = null
+                  proc = null
+              }
+          }
+
+          object Injector {
+              var scrW = 0
+              var scrH = 0
+              var rotation = Surface.ROTATION_0
+
+              private var devPath: String? = null
+              private var maxX = 0
+              private var maxY = 0
+              private var tid = 1000
+              private var held = false
+              private const val SLOT = 7
+
+              private val fallback get() = devPath == null && Build.VERSION.SDK_INT >= 29
+
+              fun ready() = devPath != null || fallback
+
+              fun probe(): Boolean {
+                  val txt = Shell.exec("getevent -pl 2>/dev/null")
+                  if (txt.isBlank()) return false
+                  val kw = listOf("touch", "synaptics", "goodix", "focal", "ft5", "nt3",
+                                  "sec_", "atmel", "himax", "novatek", "ili", "gt9")
+                  var dev: String? = null
+                  var name = ""
+                  var xMax = 0
+                  var yMax = 0
+                  var hasSlot = false
+                  var hasTid = false
+                  var bestDev: String? = null
+                  var bestX = 0
+                  var bestY = 0
+                  var best = -1
+
+                  fun flush() {
+                      val d = dev ?: return
+                      if (xMax < 400 || yMax < 400 || !(hasSlot || hasTid)) return
+                      var sc = xMax * yMax
+                      if (kw.any { name.lowercase().contains(it) }) sc *= 4
+                      if (sc > best) { best = sc; bestDev = d; bestX = xMax; bestY = yMax }
+                  }
+
+                  for (raw in txt.lineSequence()) {
+                      val l = raw.trim()
+                      if (l.startsWith("add device")) {
+                          flush()
+                          dev = l.substringAfter(": ", "").trim()
+                          name = ""; xMax = 0; yMax = 0; hasSlot = false; hasTid = false
+                          continue
+                      }
+                      if (l.startsWith("name:")) {
+                          name = l.removePrefix("name:").trim().trim('"')
+                          continue
+                      }
+                      when {
+                          l.startsWith("ABS_MT_POSITION_X") -> xMax = parseMax(l)
+                          l.startsWith("ABS_MT_POSITION_Y") -> yMax = parseMax(l)
+                          l.startsWith("ABS_MT_SLOT") -> hasSlot = true
+                          l.startsWith("ABS_MT_TRACKING_ID") -> hasTid = true
+                      }
+                  }
+                  flush()
+                  val d = bestDev ?: return false
+                  devPath = d
+                  maxX = bestX
+                  maxY = bestY
+                  return true
+              }
+
+              private fun parseMax(l: String): Int =
+                  l.substringAfter("max", "").substringAfter(" ").substringBefore(",").trim().toIntOrNull() ?: 0
+
+              private fun toDev(xs: Float, ys: Float): Pair<Int, Int> {
+                  val nx = (xs / scrW).coerceIn(0f, 1f)
+                  val ny = (ys / scrH).coerceIn(0f, 1f)
+                  return when (rotation) {
+                      Surface.ROTATION_90 -> (ny * maxX).toInt() to ((1f - nx) * maxY).toInt()
+                      Surface.ROTATION_270 -> ((1f - ny) * maxX).toInt() to (nx * maxY).toInt()
+                      else -> (nx * maxX).toInt() to (ny * maxY).toInt()
+                  }
+              }
+
+              fun down(xs: Int, ys: Int) {
+                  if (held) up()
+                  held = true
+                  if (fallback) { Shell.run("input motionevent DOWN $xs $ys"); return }
+                  val d = devPath ?: return
+                  tid = if (tid > 30000) 1000 else tid + 1
+                  val (dx, dy) = toDev(xs.toFloat(), ys.toFloat())
+                  Shell.run("sendevent $d 3 47 $SLOT; sendevent $d 3 57 $tid; " +
+                            "sendevent $d 1 330 1; sendevent $d 3 53 $dx; " +
+                            "sendevent $d 3 54 $dy; sendevent $d 0 0 0")
+              }
+
+              fun move(xs: Int, ys: Int) {
+                  if (!held) { down(xs, ys); return }
+                  if (fallback) { Shell.run("input motionevent MOVE $xs $ys"); return }
+                  val d = devPath ?: return
+                  val (dx, dy) = toDev(xs.toFloat(), ys.toFloat())
+                  Shell.run("sendevent $d 3 53 $dx; sendevent $d 3 54 $dy; sendevent $d 0 0 0")
+              }
+
+              fun up() {
+                  if (!held) return
+                  held = false
+                  if (fallback) { Shell.run("input motionevent UP $scrW $scrH"); return }
+                  val d = devPath ?: return
+                  Shell.run("sendevent $d 3 57 -1; sendevent $d 1 330 0; sendevent $d 0 0 0")
+              }
+          }
+
+          object Detector {
+              private const val STEP = 4
+              private const val CELL = 16
+              private const val MIN_HITS = 4
+              private const val MIN_CELLS = 3
+              private const val MIN_W = 16
+              private const val MAX_ASPECT = 0.9f
+
+              data class Target(val cx: Float, val cy: Float,
+                                val l: Int, val t: Int, val r: Int, val b: Int, val score: Float)
+
+              fun find(buf: ByteBuffer, w: Int, h: Int, rowStride: Int, pixStride: Int): Target? {
+                  val cols = w / CELL
+                  val rows = h / CELL
+                  if (cols < 4 || rows < 4) return null
+                  val grid = IntArray(cols * rows)
+                  val x0 = (w * 0.10f).toInt(); val x1 = (w * 0.90f).toInt()
+                  val y0 = (h * 0.15f).toInt(); val y1 = (h * 0.85f).toInt()
+
+                  var y = y0
+                  while (y < y1) {
+                      val rowBase = y * rowStride
+                      var x = x0
+                      while (x < x1) {
+                          val i = rowBase + x * pixStride
+                          val r = buf.get(i).toInt() and 0xFF
+                          if (r > 115) {
+                              val g = buf.get(i + 1).toInt() and 0xFF
+                              val b = buf.get(i + 2).toInt() and 0xFF
+                              if (r - g > 45 && r - b > 45 && g < 170) {
+                                  grid[(y / CELL) * cols + (x / CELL)]++
+                              }
+                          }
+                          x += STEP
+                      }
+                      y += STEP
+                  }
+
+                  val seen = BooleanArray(cols * rows)
+                  val stack = IntArray(cols * rows)
+                  var best: Target? = null
+                  val cx = w / 2f
+                  val cy = h / 2f
+
+                  for (idx in grid.indices) {
+                      if (seen[idx] || grid[idx] < MIN_HITS) continue
+                      var sp = 0
+                      stack[sp++] = idx
+                      seen[idx] = true
+                      var minC = cols; var maxC = -1
+                      var minR = rows; var maxR = -1
+                      var cells = 0; var hits = 0
+                      while (sp > 0) {
+                          val cur = stack[--sp]
+                          val cc = cur % cols
+                          val rr = cur / cols
+                          cells++
+                          hits += grid[cur]
+                          if (cc < minC) minC = cc
+                          if (cc > maxC) maxC = cc
+                          if (rr < minR) minR = rr
+                          if (rr > maxR) maxR = rr
+                          for (dr in -1..1) {
+                              for (dc in -1..1) {
+                                  val nc = cc + dc
+                                  val nr = rr + dr
+                                  if (nc in 0 until cols && nr in 0 until rows) {
+                                      val ni = nr * cols + nc
+                                      if (!seen[ni] && grid[ni] >= MIN_HITS) {
+                                          seen[ni] = true
+                                          stack[sp++] = ni
+                                      }
+                                  }
+                              }
+                          }
+                      }
+                      if (cells < MIN_CELLS) continue
+                      val l = minC * CELL
+                      val r = (maxC + 1) * CELL
+                      val t = minR * CELL
+                      val b = (maxR + 1) * CELL
+                      val bw = r - l
+                      val bh = b - t
+                      if (bw < MIN_W || bh <= 0) continue
+                      if (bh.toFloat() / bw > MAX_ASPECT) continue
+                      val ax = (l + r) / 2f
+                      val ay = b + bh * 0.85f
+                      val dist = hypot(ax - cx, ay - cy)
+                      val score = hits / (1f + dist * 0.015f)
+                      if (best == null || score > best!!.score) {
+                          best = Target(ax, ay, l, t, r, b, score)
+                      }
+                  }
+                  return best
+              }
+          }
+
+          class AimEngine {
+              companion object {
+                  const val FOV = 200f
+                  private const val STRENGTH = 0.32f
+                  private const val MAX_STEP = 42f
+                  private const val DEAD = 7f
+                  private const val SKIP = 0.06f
+              }
+
+              private var nextAt = 0L
+
+              fun decide(t: Detector.Target?, cw: Int, ch: Int, now: Long): Pair<Float, Float>? {
+                  if (t == null) return null
+                  if (now < nextAt) return null
+                  if (Random.nextFloat() < SKIP) return null
+                  var dx = t.cx - cw / 2f
+                  var dy = t.cy - ch / 2f
+                  val d = hypot(dx, dy)
+                  if (d < DEAD || d > FOV) return null
+                  dx = dx * STRENGTH + Random.nextFloat() * 5f - 2.5f
+                  dy = dy * STRENGTH + Random.nextFloat() * 5f - 2.5f
+                  val m = hypot(dx, dy)
+                  if (m > MAX_STEP) { dx = dx / m * MAX_STEP; dy = dy / m * MAX_STEP }
+                  nextAt = now + Random.nextLong(60, 120)
+                  return dx to dy
+              }
+          }
+
+          class OverlayView(c: Context) : View(c) {
+              @Volatile
+              var target: Detector.Target? = null
+                  set(v) { field = v; postInvalidateOnAnimation() }
+
+              private val box = Paint().apply {
+                  style = Paint.Style.STROKE; strokeWidth = 3f; color = 0xFF00E5FF.toInt()
+              }
+              private val fovPaint = Paint().apply {
+                  style = Paint.Style.STROKE; strokeWidth = 2f; color = 0x5500E5FF
+              }
+              private val dot = Paint().apply {
+                  style = Paint.Style.FILL; color = 0xFFFF0055.toInt()
+              }
+
+              override fun onDraw(canvas: Canvas) {
+                  val k = width / 540f
+                  canvas.drawCircle(width / 2f, height / 2f, AimEngine.FOV * k, fovPaint)
+                  val t = target ?: return
+                  canvas.drawRect(t.l * k, t.t * k, t.r * k, t.b * k, box)
+                  canvas.drawCircle(t.cx * k, t.cy * k, 6f * k, dot)
+              }
+          }
+
+          class CaptureService : Service() {
+              private lateinit var wm: WindowManager
+              private var overlay: OverlayView? = null
+              private var projection: MediaProjection? = null
+              private var vd: VirtualDisplay? = null
+              private var reader: ImageReader? = null
+              private var thread: HandlerThread? = null
+              private var handler: Handler? = null
+              private var capW = 540
+              private var capH = 1000
+              private var scrW = 0
+              private var scrH = 0
+              private var lastFrame = 0L
+              private var held = false
+              private var px = 0f
+              private var py = 0f
+              private var lastSeen = 0L
+              private val engine = AimEngine()
+
+              override fun onCreate() {
+                  super.onCreate()
+                  wm = getSystemService(WINDOW_SERVICE)
+                  thread = HandlerThread("cap").also { it.start() }
+                  handler = Handler(thread!!.looper)
+              }
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  startF
